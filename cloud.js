@@ -60,6 +60,9 @@ async function refresh() {
 
     const session = check(await sb.auth.getSession());
 
+    $('loginFields').hidden = !!session.session;
+    $('logout').hidden = !session.session;
+    $('check').hidden = !session.session;
     if (!session.session) {
         user = null;
         $('authstatus').textContent = 'Please sign in.';
@@ -81,7 +84,7 @@ async function refresh() {
         check(
             await sb.from('profiles').insert({
                 id: user.id,
-                name: (user.user_metadata?.name || 'Member')
+                name: (user.user_metadata?.name || user.user_metadata?.full_name || 'Member')
                     .slice(0, 60)
             })
         );
@@ -194,6 +197,27 @@ $('logout').onclick = run(async () => {
 });
 
 $('check').onclick = run(refresh);
+const redirect = location.origin + location.pathname;
+$('google').onclick = run(async () => {
+    check(await sb.auth.signInWithOAuth({provider:'google', options:{redirectTo:redirect}}));
+});
+$('forgot').onclick = run(async () => {
+    const email = $('email').value.trim();
+    if (!email) throw new Error('Enter your email first.');
+    check(await sb.auth.resetPasswordForEmail(email,{redirectTo:redirect}));
+    $('authstatus').textContent = 'Check your email for a reset link.';
+});
+let recovering = location.hash.includes('type=recovery');
+sb.auth.onAuthStateChange((event) => {
+    if(event === 'PASSWORD_RECOVERY') { recovering = true; setTimeout(resetPassword,0); }
+});
+async function resetPassword(){
+    if (!recovering) return;
+    const password = prompt('Enter a new password (at least 8 characters)');
+    if (!password || password.length < 8) { $('authstatus').textContent='Password reset cancelled. Request a new link to retry.'; await sb.auth.signOut(); return; }
+    check(await sb.auth.updateUser({password})); recovering=false; await refresh();
+}
+
 
 // ==========================================
 // LOAD MEMORIES FROM SUPABASE
@@ -209,7 +233,7 @@ async function load() {
     const paths = [
         ...new Set(
             data.flatMap(m => [
-                m.path,
+                m.parts?.length ? null : m.path,
                 m.poster
             ]).filter(Boolean)
         )
@@ -539,11 +563,23 @@ async function show(m) {
 
     // Generate a fresh signed URL when opening a memory.
 
-    const signed = check(
-        await bucket.createSignedUrl(m.path, 3600)
-    );
-
-    media.src = signed.signedUrl;
+    releaseVideo();
+    if (m.parts?.length) {
+        body.append(el('p','Loading large video…'));
+        if (!$('viewer').open) $('viewer').showModal();
+        const blobs = [];
+        const token = ++videoGeneration;
+        for (const path of m.parts) {
+            blobs.push(check(await bucket.download(path)));
+            if (token !== videoGeneration) return;
+        }
+        videoURL = URL.createObjectURL(new Blob(blobs,{type:m.media_mime || 'video/mp4'}));
+        media.src = videoURL;
+        body.lastChild.remove();
+    } else {
+        const signed = check(await bucket.createSignedUrl(m.path,3600));
+        media.src = signed.signedUrl;
+    }
 
     if (m.type === 'video') {
         media.controls = true;
@@ -844,143 +880,65 @@ $('add').onclick = () => {
 // SHARED MEDIA UPLOADS
 // ==========================================
 
-$('uploadform').onsubmit = async e => {
-    e.preventDefault();
-
-    if (!profile?.approved || !user) {
-        $('status').textContent =
-            'You must be signed in and approved.';
-        return;
-    }
-
-    const files = Array.from($('files').files);
-
-    const submitButton = $('uploadform')
-        .querySelector('button[type="submit"]');
-
-    if (!files.length) {
-        $('status').textContent =
-            'Please select at least one file.';
-        return;
-    }
-
-    const allowedTypes = [
-        'image/jpeg',
-        'image/png',
-        'image/webp',
-        'image/gif',
-        'video/mp4',
-        'video/webm',
-        'video/quicktime'
-    ];
-
-    let uploaded = 0;
-    const failures = [];
-
-    if (submitButton) {
-        submitButton.disabled = true;
-    }
-
-    try {
-        for (let i = 0; i < files.length; i++) {
-            const file = files[i];
-
-            $('status').textContent =
-                `Uploading ${i + 1} of ${files.length}: ` +
-                file.name;
-
-            try {
-                if (file.size > 50 * 1024 * 1024) {
-                    throw new Error(
-                        'File exceeds the 50 MiB limit.'
-                    );
-                }
-
-                if (!allowedTypes.includes(file.type)) {
-                    throw new Error(
-                        'Unsupported file format.'
-                    );
-                }
-
-                const id = crypto.randomUUID();
-
-                const extension =
-                    file.name.split('.').pop()
-                        .replace(/[^a-zA-Z0-9]/g, '')
-                        .toLowerCase();
-
-                const path =
-                    user.id + '/' + id +
-                    (extension ? '.' + extension : '');
-
-                check(
-                    await bucket.upload(path, file, {
-                        contentType: file.type,
-                        upsert: false
-                    })
-                );
-
-                check(
-                    await sb.from('memories').insert({
-                        id,
-                        path,
-                        year: $('year').value,
-                        type: file.type.startsWith('video/')
-                            ? 'video'
-                            : 'photo',
-                        title: (
-                            $('title').value.trim() ||
-                            file.name
-                        ).slice(0, 200),
-                        caption: $('caption').value.trim()
-                    })
-                );
-
-                uploaded++;
-
-            } catch (error) {
-                console.error(
-                    'Upload failed:',
-                    file.name,
-                    error
-                );
-
-                failures.push(
-                    file.name + ': ' + error.message
-                );
+let videoURL, videoGeneration=0;
+function releaseVideo(){videoGeneration++; if(videoURL) URL.revokeObjectURL(videoURL); videoURL=null;}
+$('viewer').addEventListener('close',()=>{releaseVideo(); $('viewbody').replaceChildren();});
+const MiB=1024*1024;
+const allowed=['image/jpeg','image/png','image/webp','image/gif','video/mp4','video/webm','video/quicktime'];
+function canvasBlob(canvas){return new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',0.85));}
+async function photo(file){
+    if(!['image/jpeg','image/png','image/webp'].includes(file.type) || file.size<MiB) return file;
+    const url=URL.createObjectURL(file);
+    try {const img=new Image(); img.src=url; await img.decode();
+        const scale=Math.min(1,1920/Math.max(img.width,img.height));
+        if(file.type!=='image/jpeg') return file; // preserve transparency
+        const c=document.createElement('canvas'); c.width=Math.max(1,Math.round(img.width*scale)); c.height=Math.max(1,Math.round(img.height*scale));
+        c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+        const b=await canvasBlob(c); return b && b.size<file.size ? b:file;
+    } catch{return file;} finally{URL.revokeObjectURL(url);}
+}
+async function preview(file){
+    const url=URL.createObjectURL(file), v=document.createElement('video');
+    v.muted=true; v.playsInline=true; v.preload='auto';
+    try {await new Promise((resolve,reject)=>{const t=setTimeout(()=>reject(Error('Preview timeout')),12000); v.onloadeddata=()=>{clearTimeout(t);resolve();};v.onerror=()=>{clearTimeout(t);reject(Error('Preview unavailable'));};v.src=url;});
+        const c=document.createElement('canvas'); const scale=Math.min(1,640/Math.max(v.videoWidth,v.videoHeight)); c.width=Math.max(1,Math.round(v.videoWidth*scale));c.height=Math.max(1,Math.round(v.videoHeight*scale));c.getContext('2d').drawImage(v,0,0,c.width,c.height);
+        return {blob:await canvasBlob(c),duration:Number.isFinite(v.duration)?Math.round(v.duration):null};
+    }catch{return {};}finally{v.removeAttribute('src');v.load();URL.revokeObjectURL(url);}
+}
+$('uploadform').onsubmit=async e=>{
+    e.preventDefault(); if(!profile?.approved || !user)return;
+    const files=[...$('files').files], submit=$('uploadform').querySelector('[type=submit]'), progress=$('progress');
+    const owner=user.id, title=$('title').value.trim(), caption=$('caption').value.trim(), year=$('year').value;
+    submit.disabled=true; progress.hidden=false; let uploaded=0; const failures=[];
+    try {for(const file of files){
+        const paths=[]; let committed=false;
+        try{
+            progress.value=0; $('status').textContent='Preparing '+file.name;
+            if(!allowed.includes(file.type))throw Error('Unsupported format');
+            if(file.size>200*MiB)throw Error('Maximum file size is 200 MiB. Compress the video on your device first.');
+            const video=file.type.startsWith('video/');
+            const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer())),x=>x.toString(16).padStart(2,'0')).join('');
+            const existing=check(await sb.from('memories').select('id').eq('id',hash).maybeSingle());
+            if(existing)throw Error('This file is already in the scrapbook');
+            const payload=video?file:await photo(file);
+            if(!video && payload.size>50*MiB)throw Error('Photo exceeds 50 MiB after preparation');
+            const prefix=owner+'/'+crypto.randomUUID();
+            const parts=[]; const count=Math.ceil(payload.size/(25*MiB));
+            if(!count)throw Error('Empty file');
+            const chunked=video && payload.size>50*MiB;
+            const total=chunked?count:1;
+            for(let i=0;i<total;i++){
+                const path=prefix+(chunked?'/part-'+String(i).padStart(3,'0'):'.'+(payload.type==='image/jpeg'?'jpg':file.name.split('.').pop().replace(/[^a-z0-9]/gi,'')));
+                const blob=chunked?payload.slice(i*25*MiB,(i+1)*25*MiB,file.type):payload;
+                $('status').textContent=`Uploading ${file.name} — part ${i+1}/${total}`;
+                check(await bucket.upload(path,blob,{contentType:payload.type,upsert:false})); paths.push(path);parts.push(path);progress.value=90*(i+1)/total;
             }
-        }
-
-        await load();
-
-        if (failures.length) {
-            $('status').textContent =
-                `${uploaded} uploaded. ` +
-                `${failures.length} failed. ` +
-                failures.join(' | ');
-        } else {
-            $('status').textContent =
-                `${uploaded} memories uploaded successfully!`;
-
-            $('uploadform').reset();
-        }
-
-    } catch (error) {
-        console.error(error);
-
-        $('status').textContent = error.message;
-
-    } finally {
-        if (submitButton) {
-            submitButton.disabled = false;
-        }
-    }
+            let poster=null,duration=null;
+            if(video){const info=await preview(file);duration=info.duration??null;if(info.blob){const path=prefix+'-poster.jpg';const result=await bucket.upload(path,info.blob,{contentType:'image/jpeg'});if(!result.error){poster=path;paths.push(path);}}}
+            check(await sb.from('memories').insert({id:hash,path:parts[0],parts:chunked?parts:null,media_mime:payload.type,poster,duration,year,type:video?'video':'photo',title:(title||file.name).slice(0,200),caption}));
+            committed=true;uploaded++;progress.value=100;
+        }catch(err){if(!committed && paths.length){const cleanup=await bucket.remove(paths);if(cleanup.error)console.warn('Cleanup failed',cleanup.error);}failures.push(file.name+': '+err.message);}
+    } await load(); $('status').textContent=`${uploaded} uploaded. ${failures.join(' | ')}`;if(!failures.length)$('uploadform').reset();
+    }catch(err){$('status').textContent=err.message;}finally{submit.disabled=false;progress.hidden=true;}
 };
-
-// ==========================================
-// START APPLICATION
-// ==========================================
-
-console.log('Special Needz — Banner Fix Loaded');
-
 run(refresh)();
